@@ -5,12 +5,23 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>RestoControl POS & KDS - Mookah</title>
 <script src="https://cdn.tailwindcss.com"></script>
+<script>
+if (window.tailwind) tailwind.config = { theme: { extend: {
+  fontFamily: { sans: ['ui-sans-serif', 'system-ui', '-apple-system', '"Segoe UI"', 'Roboto', 'sans-serif'] },
+  colors: { gray: { 50: '#f6f7f9', 100: '#eceef2', 200: '#d5d9e0', 300: '#b0b6c3', 400: '#868e9e', 500: '#626a7b', 600: '#444b5a', 700: '#2e3441', 750: '#262b37', 800: '#1c212b', 850: '#171b24', 900: '#10131a', 950: '#0b0d12' } }
+} } };
+</script>
 <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <style>
   .scroll-thin::-webkit-scrollbar{width:6px;height:6px}
   .scroll-thin::-webkit-scrollbar-thumb{background:#374151;border-radius:6px}
   button:disabled{opacity:.45;cursor:not-allowed}
+  body{-webkit-font-smoothing:antialiased}
+  @keyframes lateGlow{0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,0)}50%{box-shadow:0 0 0 5px rgba(239,68,68,.45)}}
+  .late{animation:lateGlow 1.2s ease-in-out infinite}
+  @keyframes voidFlash{0%,100%{background:#7f1d1d}50%{background:#dc2626}}
+  .void-flash{animation:voidFlash .9s ease-in-out infinite}
 </style>
 </head>
 <body class="bg-gray-900 text-gray-100 font-sans h-screen flex flex-col">
@@ -96,7 +107,7 @@ const S = {
   rate: null, rateRow: null, settings: {},
   view: 'salon', adminTab: 'menu', selVisit: null, vt: [],
   cart: [], cat: null, note: '', beepOn: true,
-  dirty: new Set(), pendingRender: false, ticketsLoaded: false, acc: null, live: false
+  dirty: new Set(), pendingRender: false, ticketsLoaded: false, acc: null, live: false, seenVoids: new Set(), rateLog: null
 };
 
 /* ---------- Utilidades ---------- */
@@ -108,6 +119,18 @@ const bsOf = (u) => (S.rate ? bsFmt(u * S.rate) : '');
 const mins = (ts) => Math.max(0, Math.floor((Date.now() - new Date(ts).getTime()) / 60000));
 const errMsg = (e) => (e && e.message) ? e.message : String(e);
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+/* Color de una comanda según los minutos esperando: verde -> amarillo -> naranja -> rojo.
+   Llega a rojo al cumplirse "kds_target_minutes" (ajuste del restaurante, 15 por defecto). */
+function heat(age) {
+  const T = Math.max(1, Number(S.settings.kds_target_minutes) || 15);
+  const r = Math.min(Math.max(age, 0) / T, 1);
+  const hue = Math.round(150 - r * 150);
+  return { late: age >= T, border: `hsl(${hue} 75% 50%)`,
+    bg: `hsl(${hue} ${45 + Math.round(r * 30)}% ${13 + Math.round(r * 7)}%)`,
+    chip: `hsl(${hue} 70% ${r < 0.35 ? 30 : 38}%)` };
+}
+const ageLabel = (m) => (m < 1 ? 'recién' : m + ' min');
+const hasLiveVoid = (t) => t.status !== 'despachado' && (t.order_items || []).some((i) => i.voided_at);
 function normalizePhone(p) {           // misma regla que el servidor (Venezuela)
   const v = String(p || '').replace(/\D/g, '');
   if (!v) return null;
@@ -186,7 +209,7 @@ async function onSignedIn(session) {
     if (canCaja()) await loadTotals();
     startRealtime();
     render();
-    setInterval(() => { if (!isTyping()) render(); }, 30000);
+    setInterval(() => { if (!isTyping()) render(); }, 20000);
     setInterval(() => { if (!isTyping()) refreshAll(); }, 60000);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(); });
   } catch (e) { toast('Error al iniciar: ' + errMsg(e), 'error'); }
@@ -230,8 +253,16 @@ async function loadTickets() {
     .or(`status.neq.despachado,dispatched_at.gte.${since}`).order('created_at'));
   const prev = new Set(S.tickets.map((t) => t.id));
   const fresh = data.filter((t) => !prev.has(t.id) && t.status === 'por_empezar');
-  S.tickets = data;
-  if (S.ticketsLoaded && fresh.length && S.view.startsWith('kds:') && fresh.some((t) => t.station_code === S.view.slice(4))) beep();
+  const voidedNow = new Set();
+  data.forEach((t) => (t.order_items || []).forEach((i) => { if (i.voided_at) voidedNow.add(i.id); }));
+  const newVoids = data.flatMap((t) => (t.status === 'despachado' ? [] : (t.order_items || []).filter((i) => i.voided_at && !S.seenVoids.has(i.id)).map((i) => ({ t, i }))));
+  S.tickets = data; S.seenVoids = voidedNow;
+  const watching = (code) => (isStation() ? S.station === code : S.view === 'kds:' + code);
+  if (S.ticketsLoaded) {
+    const mine = newVoids.filter((x) => watching(x.t.station_code));
+    if (mine.length) { beep('void'); toast(`⚠ ANULADO: ${mine[0].i.qty}× ${mine[0].i.name} (Mesa ${mine[0].t.table_label}). No lo prepares.`, 'error'); }
+    else if (fresh.some((t) => watching(t.station_code))) beep();
+  }
   S.ticketsLoaded = true;
 }
 async function loadVisitTickets() {
@@ -284,13 +315,17 @@ async function applyDirty() {
 }
 function safeRender() { if (isTyping()) { S.pendingRender = true; return; } render(); }
 document.addEventListener('focusout', () => { setTimeout(() => { if (S.pendingRender && !isTyping()) { S.pendingRender = false; render(); } }, 50); });
-function beep() {
+function beep(kind) {
   if (!S.beepOn) return;
   try {
     const c = beep.ctx || (beep.ctx = new (window.AudioContext || window.webkitAudioContext)());
-    const o = c.createOscillator(), g = c.createGain();
-    o.connect(g); g.connect(c.destination); o.frequency.value = 880;
-    g.gain.setValueAtTime(0.15, c.currentTime); o.start(); o.stop(c.currentTime + 0.25);
+    const tone = (f, t0, d) => {
+      const o = c.createOscillator(), g = c.createGain();
+      o.connect(g); g.connect(c.destination); o.frequency.value = f;
+      g.gain.setValueAtTime(0.18, c.currentTime + t0); o.start(c.currentTime + t0); o.stop(c.currentTime + t0 + d);
+    };
+    if (kind === 'void') { tone(440, 0, 0.18); tone(330, 0.22, 0.18); tone(440, 0.44, 0.18); tone(330, 0.66, 0.3); }
+    else tone(880, 0, 0.25);
   } catch (e) { /* sin audio */ }
 }
 
@@ -318,8 +353,9 @@ function render() {
   if (!views.find((v) => v.id === S.view)) S.view = views[0].id;
   $('nav').innerHTML = views.length > 1 ? views.map((v) =>
     `<button data-act="setView" data-id="${esc(v.id)}" class="px-3 py-1.5 rounded text-xs font-bold whitespace-nowrap transition ${S.view === v.id ? 'bg-indigo-600 text-white' : 'text-gray-400 hover:text-white'}"><i class="fa-solid ${v.icon} mr-1"></i>${esc(v.label)}</button>`).join('') : '';
+  const stale = S.rate && (S.settings.rate_mode || 'auto') !== 'manual' && S.rateRow && (Date.now() - new Date(S.rateRow.created_at).getTime()) > 36 * 3600000;
   $('rate-pill').innerHTML = S.rate
-    ? `<div class="flex items-center bg-gray-900 px-3 py-1.5 rounded-lg border border-emerald-500/40 text-xs gap-2"><i class="fa-solid fa-money-bill-transfer text-emerald-400"></i><span class="text-gray-400">Tasa</span><span class="font-mono font-bold text-emerald-300">${bsFmt(S.rate)}</span></div>`
+    ? `<div class="flex items-center bg-gray-900 px-3 py-1.5 rounded-lg border ${stale ? 'border-amber-500/60' : 'border-emerald-500/30'} text-xs gap-2" title="${stale ? 'La tasa lleva más de 36 horas sin actualizarse' : ''}"><i class="fa-solid ${stale ? 'fa-triangle-exclamation text-amber-400' : 'fa-money-bill-transfer text-emerald-400'}"></i><span class="text-gray-400">Tasa</span><span class="font-mono font-bold ${stale ? 'text-amber-300' : 'text-emerald-300'}">${bsFmt(S.rate)}</span></div>`
     : `<button ${isAdmin() ? 'data-act="goRate"' : ''} class="flex items-center bg-red-950 px-3 py-1.5 rounded-lg border border-red-700 text-xs gap-2 text-red-300"><i class="fa-solid fa-triangle-exclamation"></i>Falta la tasa del día</button>`;
   if (S.view === 'salon') renderSalon();
   else if (S.view === 'caja') renderCaja();
@@ -333,18 +369,22 @@ function render() {
    ===================================================================== */
 function tableCard(t) {
   const v = visitOfTable(t.id);
-  const tone = { disponible: ['border-emerald-600', 'text-emerald-400', 'Disponible'], ocupada: ['border-red-600', 'text-red-400', 'Ocupada'], por_limpiar: ['border-amber-500', 'text-amber-400', 'Por limpiar'] }[t.status];
+  const tone = { disponible: ['bg-emerald-400', 'text-emerald-300', 'Disponible'], ocupada: ['bg-rose-400', 'text-rose-300', 'Ocupada'], por_limpiar: ['bg-amber-400', 'text-amber-300', 'Por limpiar'] }[t.status];
   let extra = '';
   if (t.status === 'ocupada' && v) {
     const tk = S.tickets.filter((x) => x.orders && x.orders.visit_id === v.id);
-    const ready = tk.filter((x) => x.status === 'despachado').length;
-    extra = `<div class="text-xs mt-2 text-gray-200 truncate">${esc(custName(v))}</div>
+    const pending = tk.filter((x) => x.status !== 'despachado');
+    const worst = pending.reduce((a, x) => Math.max(a, mins(x.created_at)), -1);
+    const h = worst >= 0 ? heat(worst) : null;
+    extra = `<div class="text-sm mt-2 text-gray-100 truncate">${esc(custName(v))}</div>
       <div class="text-[11px] text-gray-400">${v.guests} pers. · ${mins(v.opened_at)} min</div>
-      ${tk.length ? `<div class="text-[11px] mt-1 text-sky-300">${ready}/${tk.length} comandas listas</div>` : ''}
+      ${h ? `<div class="${h.late ? 'late ' : ''}mt-2 inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full text-white" style="background:${h.chip}"><i class="fa-regular fa-clock"></i>${pending.length} en espera · ${ageLabel(worst)}</div>`
+        : (tk.length ? `<div class="mt-2 text-[11px] text-emerald-300"><i class="fa-solid fa-check mr-1"></i>${tk.length} comandas listas</div>` : '')}
       ${v.roulette_eligible ? '<div class="text-[11px] mt-1 text-fuchsia-300"><i class="fa-solid fa-dharmachakra mr-1"></i>Ruleta habilitada</div>' : ''}`;
   } else if (t.status === 'por_limpiar') extra = '<div class="text-xs mt-2 text-amber-300">Toca para marcar lista</div>';
-  return `<button data-act="tableClick" data-id="${t.id}" class="text-left bg-gray-800 hover:bg-gray-750 border-2 ${tone[0]} rounded-xl p-4 transition">
-    <div class="flex justify-between items-start"><span class="text-lg font-bold">Mesa ${esc(t.number)}</span><span class="text-[10px] font-bold uppercase ${tone[1]}">${tone[2]}</span></div>
+  return `<button data-act="tableClick" data-id="${t.id}" class="relative overflow-hidden text-left bg-gray-850 hover:bg-gray-800 border border-white/5 rounded-2xl p-4 pl-5 transition">
+    <span class="absolute left-0 top-0 bottom-0 w-1.5 ${tone[0]}"></span>
+    <div class="flex justify-between items-start"><span class="text-lg font-bold">Mesa ${esc(t.number)}</span><span class="text-[10px] font-bold uppercase tracking-wide ${tone[1]}">${tone[2]}</span></div>
     <div class="text-[11px] text-gray-400">${esc(t.zone)} · ${t.capacity} pers.</div>${extra}</button>`;
 }
 function renderSalon() {
@@ -432,6 +472,18 @@ async function openVisit(id) {
 }
 function lineTotal(l) { return l.price * l.qty; }
 function cartTotal() { return S.cart.reduce((a, l) => a + lineTotal(l), 0); }
+function sentTicketHtml(t) {
+  const st = { por_empezar: ['bg-gray-600', 'En cola'], preparando: ['bg-amber-600', 'Preparando'], despachado: ['bg-emerald-600', 'Listo'] }[t.status];
+  const pending = t.status !== 'despachado';
+  const age = mins(t.created_at), h = heat(age);
+  const chip = pending
+    ? `<span class="${h.late ? 'late ' : ''}inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full text-white" style="background:${h.chip}"><i class="fa-regular fa-clock"></i>enviada hace ${ageLabel(age)}</span>`
+    : `<span class="text-[11px] text-gray-400">listo en ${t.dispatched_at ? Math.max(0, Math.round((new Date(t.dispatched_at) - new Date(t.created_at)) / 60000)) : '?'} min</span>`;
+  const items = (t.order_items || []).map((i) => i.voided_at
+    ? `<div class="flex justify-between gap-2 rounded bg-red-950 border border-red-800 text-red-200 px-2 py-1 my-0.5"><span class="line-through">${i.qty}× ${esc(i.name)}</span><b class="text-[10px] tracking-wide">ANULADO</b></div>`
+    : `<div class="flex justify-between gap-2 text-gray-200"><span>${i.qty}× ${esc(i.name)}${i.is_comp ? ' (cortesía)' : ''}</span>${isAdmin() ? `<button data-act="voidItem" data-id="${i.id}" class="text-red-400 hover:text-red-300">anular</button>` : ''}</div>`).join('');
+  return `<div class="py-2.5 border-b border-white/5 text-xs"><div class="flex justify-between items-center mb-1 gap-2"><b>${esc(stationName(t.station_code))}</b><span class="flex items-center gap-2">${chip}<span class="${st[0]} px-2 py-0.5 rounded-full font-bold">${st[1]}</span></span></div>${items}</div>`;
+}
 function renderOrderOverlay() {
   const ov = $('order-overlay');
   const v = S.visits.find((x) => x.id === S.selVisit);
@@ -476,12 +528,7 @@ function renderOrderOverlay() {
           <button data-act="sendOrder" ${S.cart.length ? '' : 'disabled'} class="w-full mt-2 bg-indigo-600 hover:bg-indigo-500 font-bold py-3 rounded-lg"><i class="fa-solid fa-paper-plane mr-2"></i>Enviar comanda</button></div>` : ''}
         <div class="bg-gray-800 border border-gray-700 rounded-xl p-3">
           <h4 class="font-bold text-sm mb-2"><i class="fa-solid fa-receipt mr-2 text-indigo-400"></i>Ya enviado</h4>
-          ${S.vt.length ? S.vt.map((t) => {
-            const st = { por_empezar: ['bg-gray-600', 'En cola'], preparando: ['bg-amber-600', 'Preparando'], despachado: ['bg-emerald-600', 'Listo'] }[t.status];
-            return `<div class="py-2 border-b border-gray-700 text-xs"><div class="flex justify-between items-center mb-1"><b>${esc(stationName(t.station_code))}</b><span class="${st[0]} px-2 py-0.5 rounded-full font-bold">${st[1]}</span></div>
-              ${(t.order_items || []).map((i) => `<div class="flex justify-between gap-2 ${i.voided_at ? 'line-through text-gray-500' : 'text-gray-200'}"><span>${i.qty}× ${esc(i.name)}${i.is_comp ? ' (cortesía)' : ''}${i.voided_at ? ' — anulado' : ''}</span>
-                ${isAdmin() && !i.voided_at ? `<button data-act="voidItem" data-id="${i.id}" class="text-red-400 hover:text-red-300">anular</button>` : ''}</div>`).join('')}</div>`;
-          }).join('') : '<p class="text-xs text-gray-500">Aún no se ha enviado nada.</p>'}
+          ${S.vt.length ? S.vt.map(sentTicketHtml).join('') : '<p class="text-xs text-gray-500">Aún no se ha enviado nada.</p>'}
         </div>
       </section></div></div>`;
 }
@@ -490,22 +537,30 @@ function renderOrderOverlay() {
    KDS
    ===================================================================== */
 function kdsCard(t) {
+  const items = t.order_items || [];
+  const live = items.filter((i) => !i.voided_at), voided = items.filter((i) => i.voided_at);
+  const done = t.status === 'despachado';
+  const allVoided = items.length > 0 && live.length === 0;
   const age = mins(t.created_at);
-  const tone = t.status === 'despachado' ? 'border-gray-600' : age >= 20 ? 'border-red-500' : age >= 10 ? 'border-amber-500' : 'border-emerald-500';
-  const btn = t.status === 'por_empezar' ? ['preparando', 'Iniciar', 'bg-amber-600 hover:bg-amber-500']
+  const h = done ? null : heat(age);
+  const btn = (allVoided && !done) ? ['despachado', 'Entendido · cerrar', 'bg-red-600 hover:bg-red-500']
+    : t.status === 'por_empezar' ? ['preparando', 'Iniciar', 'bg-amber-600 hover:bg-amber-500']
     : t.status === 'preparando' ? ['despachado', 'Despachar', 'bg-emerald-600 hover:bg-emerald-500'] : ['preparando', 'Reabrir', 'bg-gray-600 hover:bg-gray-500'];
-  return `<div class="bg-gray-800 border-l-4 ${tone} rounded-lg p-3">
-    <div class="flex justify-between items-center"><span class="font-extrabold text-lg">Mesa ${esc(t.table_label)}</span><span class="text-xs font-mono ${age >= 20 && t.status !== 'despachado' ? 'text-red-400' : 'text-gray-400'}">${age} min</span></div>
+  const style = h ? `background:${h.bg};border-left-color:${h.border}` : '';
+  return `<div class="rounded-xl p-3 border border-white/5 border-l-[6px] ${done ? 'bg-gray-850 border-l-gray-600 opacity-70' : ''} ${h && h.late ? 'late' : ''}" style="${style}">
+    ${voided.length && !done ? `<div class="void-flash text-white font-extrabold text-sm rounded-lg px-3 py-2 mb-2 flex items-center gap-2"><i class="fa-solid fa-triangle-exclamation"></i>${allVoided ? 'COMANDA ANULADA · NO PREPARAR' : 'PEDIDO MODIFICADO · HAY ÍTEMS ANULADOS'}</div>` : ''}
+    <div class="flex justify-between items-center"><span class="font-extrabold text-lg">Mesa ${esc(t.table_label)}</span>${h ? `<span class="text-xs font-mono font-bold px-2 py-0.5 rounded-full text-white" style="background:${h.chip}">${age} min</span>` : `<span class="text-xs font-mono text-gray-400">${age} min</span>`}</div>
     <div class="text-[11px] text-gray-400 mb-2">${esc(t.waiter_name)}</div>
-    ${(t.order_items || []).map((i) => `<div class="py-1 ${i.voided_at ? 'line-through text-gray-500' : ''}"><div class="font-semibold">${i.qty}× ${esc(i.name)} ${i.to_go ? '<span class="text-[10px] bg-sky-700 px-1 rounded">LLEVAR</span>' : ''} ${i.is_comp ? '<span class="text-[10px] bg-fuchsia-700 px-1 rounded">CORTESÍA</span>' : ''}</div>
+    ${live.map((i) => `<div class="py-1"><div class="font-semibold">${i.qty}× ${esc(i.name)} ${i.to_go ? '<span class="text-[10px] bg-sky-700 px-1 rounded">LLEVAR</span>' : ''} ${i.is_comp ? '<span class="text-[10px] bg-fuchsia-700 px-1 rounded">CORTESÍA</span>' : ''}</div>
       ${(i.removed_ingredients || []).length ? `<div class="text-xs text-red-300 font-semibold">SIN: ${esc(i.removed_ingredients.join(', '))}</div>` : ''}${i.item_note ? `<div class="text-xs text-amber-300">${esc(i.item_note)}</div>` : ''}</div>`).join('')}
+    ${voided.map((i) => `<div class="rounded-lg bg-red-950 border-2 border-red-500 text-red-100 px-3 py-2 my-1.5"><div class="font-bold line-through">${i.qty}× ${esc(i.name)}</div><div class="text-xs font-extrabold tracking-wider">✖ ANULADO · NO PREPARAR</div></div>`).join('')}
     ${t.note ? `<div class="mt-2 text-xs bg-amber-950 border border-amber-800 text-amber-200 rounded p-1.5">${esc(t.note)}</div>` : ''}
     <button data-act="ticketStatus" data-id="${t.id}" data-s="${btn[0]}" class="w-full mt-3 ${btn[2]} font-bold py-2 rounded-lg text-sm">${btn[1]}</button></div>`;
 }
 function renderKDS(code) {
   const list = S.tickets.filter((t) => t.station_code === code);
   const col = (st, title, color) => {
-    const arr = list.filter((t) => t.status === st);
+    const arr = list.filter((t) => t.status === st).sort((a, b) => (hasLiveVoid(b) - hasLiveVoid(a)) || (new Date(a.created_at) - new Date(b.created_at)));
     return `<div class="flex-1 min-w-[260px] flex flex-col bg-gray-850 rounded-xl border border-gray-700 overflow-hidden">
       <div class="px-3 py-2 ${color} font-bold text-sm flex justify-between"><span>${title}</span><span>${arr.length}</span></div>
       <div class="flex-1 overflow-y-auto scroll-thin p-3 space-y-3">${arr.map(kdsCard).join('') || '<p class="text-xs text-gray-500 text-center mt-4">—</p>'}</div></div>`;
@@ -555,37 +610,55 @@ function paintAccount() {
   if (!v) { closeModal(); return; }
   const t = a.t, pend = Math.max(0, round2(Number(t.total_usd) - Number(t.paid_usd)));
   const lines = a.tickets.flatMap((k) => k.order_items || []);
+  const bsv = (u) => (S.rate ? bsFmt(Number(u) * S.rate) : '—');
+  const row = (label, u, o = {}) => `<div class="${o.l || 'text-gray-400'}">${label}</div><div class="text-right font-mono ${o.v || ''}">${o.neg ? '−' : ''}${usd(u)}</div><div class="text-right font-mono text-xs ${o.b || 'text-gray-400'}">${o.neg && S.rate ? '−' : ''}${bsv(u)}</div>`;
+  const rateLine = S.rate
+    ? `<div class="text-[11px] text-gray-400 flex items-center gap-1.5"><i class="fa-solid fa-money-bill-transfer text-emerald-400"></i>Tasa ${bsFmt(S.rate)} · ${S.rateRow && S.rateRow.source === 'bcv_auto' ? 'BCV automática' : 'cargada a mano'}</div>`
+    : '<div class="text-xs text-red-300 bg-red-950 border border-red-800 rounded-lg px-3 py-2">Sin tasa del día: no se pueden mostrar montos en Bs ni cobrar en Bs.</div>';
+  const dtxt = (d) => (d.percent ? d.percent + '%' : usd(d.amount_usd));
+  const discList = a.discs.length ? `<div class="space-y-1 text-xs">${a.discs.map((d) => d.voided_at
+    ? `<div class="flex justify-between rounded-lg bg-gray-900/70 px-2.5 py-1.5 text-gray-500"><span class="line-through">${dtxt(d)} · ${esc(d.reason)}</span><span>anulado</span></div>`
+    : `<div class="flex justify-between items-center rounded-lg bg-fuchsia-950/60 border border-fuchsia-900 px-2.5 py-1.5"><span>${dtxt(d)} · ${esc(d.reason)}${d.spin_id ? ' · premio ruleta' : ''}</span>${isAdmin() && !d.spin_id ? `<span class="flex gap-3"><button data-act="discChange" data-id="${d.id}" class="text-sky-300 hover:text-sky-200 font-semibold">Cambiar</button><button data-act="discVoid" data-id="${d.id}" class="text-red-300 hover:text-red-200 font-semibold">Quitar</button></span>` : ''}</div>`).join('')}</div>` : '';
   openModal(`<div class="p-6 space-y-4">
-    <div class="flex justify-between items-center"><div><h3 class="text-lg font-bold">${esc(visitLabel(v))} · ${esc(custName(v))}</h3><p class="text-xs text-gray-400">${v.guests} personas · ${mins(v.opened_at)} min</p></div><button data-act="closeModal" class="text-gray-400"><i class="fa-solid fa-xmark"></i></button></div>
-    <div class="bg-gray-900 border border-gray-700 rounded-lg p-3 text-sm space-y-1 max-h-48 overflow-y-auto scroll-thin">${lines.map((i) => `<div class="flex justify-between ${i.voided_at ? 'line-through text-gray-500' : ''}"><span>${i.qty}× ${esc(i.name)}${i.is_comp ? ' (cortesía)' : ''}</span><span class="font-mono">${i.is_comp ? usd(0) : usd(i.qty * i.unit_price_usd)}</span></div>`).join('') || '<span class="text-gray-500">Sin consumo.</span>'}</div>
-    <div class="grid grid-cols-2 gap-2 text-sm">
-      <div class="text-gray-400">Subtotal</div><div class="text-right font-mono">${usd(t.subtotal_usd)}</div>
-      ${Number(t.discount_usd) > 0 ? `<div class="text-gray-400">Descuento</div><div class="text-right font-mono text-fuchsia-300">−${usd(t.discount_usd)}</div>` : ''}
-      <div class="font-bold">Total</div><div class="text-right font-mono font-bold">${usd(t.total_usd)} <span class="text-xs font-normal text-gray-400">${bsOf(t.total_usd)}</span></div>
-      <div class="text-gray-400">Pagado</div><div class="text-right font-mono text-emerald-300">${usd(t.paid_usd)}</div>
-      <div class="font-bold">Pendiente</div><div class="text-right font-mono font-bold ${pend > 0.01 ? 'text-amber-300' : 'text-emerald-300'}">${usd(pend)} <span class="text-xs font-normal text-gray-400">${bsOf(pend)}</span></div></div>
-    ${a.pays.length ? `<div class="text-xs space-y-1">${a.pays.map((p) => `<div class="flex justify-between bg-gray-900 rounded px-2 py-1"><span>${esc(METHODS[p.method][0])}${p.reference ? ' · ' + esc(p.reference) : ''}${p.payer_label ? ' · ' + esc(p.payer_label) : ''}</span><span class="font-mono">${p.currency === 'VES' ? bsFmt(p.amount) + ' = ' : ''}${usd(p.amount_usd)}${Number(p.tip_usd) > 0 ? ' + propina ' + usd(p.tip_usd) : ''}</span></div>`).join('')}</div>` : ''}
-    ${pend > 0.01 ? `<div class="border border-gray-700 rounded-lg p-3 space-y-2"><h4 class="font-bold text-sm">Registrar cobro</h4>
+    <div class="flex justify-between items-center"><div><h3 class="text-lg font-bold">${esc(visitLabel(v))} · ${esc(custName(v))}</h3><p class="text-xs text-gray-400">${v.guests} personas · ${mins(v.opened_at)} min</p></div><button data-act="closeModal" class="text-gray-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button></div>
+    <div class="bg-gray-900 border border-white/5 rounded-xl p-3 text-sm space-y-1 max-h-48 overflow-y-auto scroll-thin">${lines.map((i) => `<div class="flex justify-between ${i.voided_at ? 'line-through text-gray-500' : ''}"><span>${i.qty}× ${esc(i.name)}${i.is_comp ? ' (cortesía)' : ''}</span><span class="font-mono">${i.is_comp ? usd(0) : usd(i.qty * i.unit_price_usd)}</span></div>`).join('') || '<span class="text-gray-500">Sin consumo.</span>'}</div>
+    ${rateLine}
+    <div class="grid grid-cols-[1fr_auto_auto] gap-x-5 gap-y-1.5 text-sm items-baseline">
+      <div></div><div class="text-right text-[10px] uppercase tracking-wider text-gray-500">USD</div><div class="text-right text-[10px] uppercase tracking-wider text-gray-500">Bs</div>
+      ${row('Subtotal', t.subtotal_usd)}
+      ${Number(t.discount_usd) > 0 ? row('Descuento', t.discount_usd, { neg: true, l: 'text-fuchsia-300', v: 'text-fuchsia-300', b: 'text-fuchsia-300' }) : ''}
+      ${row('Total', t.total_usd, { l: 'font-bold text-base', v: 'font-bold text-base', b: 'font-bold text-gray-200' })}
+      ${row('Pagado', t.paid_usd, { v: 'text-emerald-300', b: 'text-emerald-300' })}
+      ${row('Pendiente', pend, { l: 'font-bold', v: 'font-bold ' + (pend > 0.01 ? 'text-amber-300' : 'text-emerald-300'), b: 'font-bold ' + (pend > 0.01 ? 'text-amber-300' : 'text-emerald-300') })}</div>
+    ${a.pays.length ? `<div class="text-xs space-y-1">${a.pays.map((p) => `<div class="flex justify-between bg-gray-900 rounded-lg px-2.5 py-1.5"><span>${esc(METHODS[p.method][0])}${p.reference ? ' · ' + esc(p.reference) : ''}${p.payer_label ? ' · ' + esc(p.payer_label) : ''}</span><span class="font-mono">${p.currency === 'VES' ? bsFmt(p.amount) + ' = ' : ''}${usd(p.amount_usd)}${Number(p.tip_usd) > 0 ? ' + propina ' + usd(p.tip_usd) : ''}</span></div>`).join('')}</div>` : ''}
+    ${pend > 0.01 ? `<div class="border border-white/10 rounded-xl p-3 space-y-2"><h4 class="font-bold text-sm">Registrar cobro</h4>
       <div class="grid grid-cols-2 gap-2">
-        <select id="pay-method" data-change="payMethod" class="bg-gray-900 border border-gray-700 rounded px-2 py-2 text-sm">${Object.entries(METHODS).map(([k, m]) => `<option value="${k}">${m[0]}</option>`).join('')}</select>
-        <div class="flex gap-1"><input id="pay-amount" type="number" step="0.01" min="0" placeholder="Monto" class="flex-1 min-w-0 bg-gray-900 border border-gray-700 rounded px-2 py-2 text-sm"><button data-act="payRest" class="bg-gray-700 hover:bg-gray-600 px-2 rounded text-xs font-bold" title="Pagar saldo">Saldo</button></div>
-        <input id="pay-ref" placeholder="Referencia (Pago Móvil / Zelle / lote)" class="bg-gray-900 border border-gray-700 rounded px-2 py-2 text-sm">
-        <input id="pay-tip" type="number" step="0.01" min="0" placeholder="Propina USD (opcional)" class="bg-gray-900 border border-gray-700 rounded px-2 py-2 text-sm">
-        <input id="pay-payer" placeholder="Pagador (cuentas divididas)" class="col-span-2 bg-gray-900 border border-gray-700 rounded px-2 py-2 text-sm"></div>
-      <p id="pay-hint" class="text-[11px] text-gray-400">Monto en USD.</p>
+        <select id="pay-method" data-change="payMethod" class="bg-gray-900 border border-white/10 rounded-lg px-2 py-2 text-sm">${Object.entries(METHODS).map(([k, m]) => `<option value="${k}">${m[0]}</option>`).join('')}</select>
+        <div class="flex gap-1"><input id="pay-amount" type="number" step="0.01" min="0" placeholder="Monto" class="flex-1 min-w-0 bg-gray-900 border border-white/10 rounded-lg px-2 py-2 text-sm"><button data-act="payRest" class="bg-gray-700 hover:bg-gray-600 px-2 rounded-lg text-xs font-bold" title="Pagar saldo">Saldo</button></div>
+        <input id="pay-ref" placeholder="Referencia (Pago Móvil / Zelle / lote)" class="bg-gray-900 border border-white/10 rounded-lg px-2 py-2 text-sm">
+        <input id="pay-tip" type="number" step="0.01" min="0" placeholder="Propina USD (opcional)" class="bg-gray-900 border border-white/10 rounded-lg px-2 py-2 text-sm">
+        <input id="pay-payer" placeholder="Pagador (cuentas divididas)" class="col-span-2 bg-gray-900 border border-white/10 rounded-lg px-2 py-2 text-sm"></div>
+      <p class="text-[11px] text-gray-400"><span id="pay-hint">Monto en USD.</span> <b id="pay-eq" class="text-emerald-300"></b></p>
       <button data-act="payAdd" class="w-full bg-emerald-600 hover:bg-emerald-500 font-bold py-2.5 rounded-lg">Registrar cobro</button></div>` : ''}
-    ${isAdmin() && pend > 0.01 ? `<div class="border border-fuchsia-900 rounded-lg p-3 space-y-2"><h4 class="font-bold text-sm text-fuchsia-300">Descuento (requiere aprobación gerencial)</h4>
-      <div class="flex gap-2"><input id="disc-pct" type="number" min="1" max="100" placeholder="%" class="w-20 bg-gray-900 border border-gray-700 rounded px-2 py-2 text-sm"><input id="disc-reason" placeholder="Motivo" class="flex-1 bg-gray-900 border border-gray-700 rounded px-2 py-2 text-sm"><button data-act="discAdd" class="bg-fuchsia-700 hover:bg-fuchsia-600 px-3 rounded text-sm font-bold">Aplicar</button></div></div>` : ''}
-    <div class="border border-gray-700 rounded-lg p-3 space-y-2"><h4 class="font-bold text-sm">Factura fiscal (emitida en la máquina fiscal)</h4>
-      ${a.invs.map((i) => `<div class="text-xs bg-gray-900 rounded px-2 py-1">Factura Nº <b>${esc(i.invoice_number)}</b>${i.machine_serial ? ' · serie ' + esc(i.machine_serial) : ''}</div>`).join('')}
-      <div class="flex gap-2"><input id="inv-num" placeholder="Nº de factura" class="flex-1 bg-gray-900 border border-gray-700 rounded px-2 py-2 text-sm"><input id="inv-serial" placeholder="Serial máquina (opc.)" class="flex-1 bg-gray-900 border border-gray-700 rounded px-2 py-2 text-sm"><button data-act="invAdd" class="bg-gray-700 hover:bg-gray-600 px-3 rounded text-sm font-bold">Guardar</button></div></div>
+    ${isAdmin() ? `<div class="border border-fuchsia-900/70 rounded-xl p-3 space-y-2"><h4 class="font-bold text-sm text-fuchsia-300">Descuento (solo gerencia)</h4>
+      ${discList}
+      <div class="flex gap-2"><input id="disc-pct" type="number" min="1" max="100" placeholder="%" class="w-20 bg-gray-900 border border-white/10 rounded-lg px-2 py-2 text-sm"><input id="disc-reason" placeholder="Motivo" class="flex-1 bg-gray-900 border border-white/10 rounded-lg px-2 py-2 text-sm"><button data-act="discAdd" class="bg-fuchsia-700 hover:bg-fuchsia-600 px-3 rounded-lg text-sm font-bold">Aplicar</button></div></div>` : (a.discs.length ? `<div class="border border-fuchsia-900/70 rounded-xl p-3 space-y-2"><h4 class="font-bold text-sm text-fuchsia-300">Descuentos</h4>${discList}</div>` : '')}
+    <div class="border border-white/10 rounded-xl p-3 space-y-2"><h4 class="font-bold text-sm">Factura fiscal (emitida en la máquina fiscal)</h4>
+      ${a.invs.map((i) => `<div class="text-xs bg-gray-900 rounded-lg px-2.5 py-1.5">Factura Nº <b>${esc(i.invoice_number)}</b>${i.machine_serial ? ' · serie ' + esc(i.machine_serial) : ''}</div>`).join('')}
+      <div class="flex gap-2"><input id="inv-num" placeholder="Nº de factura" class="flex-1 bg-gray-900 border border-white/10 rounded-lg px-2 py-2 text-sm"><input id="inv-serial" placeholder="Serial máquina (opc.)" class="flex-1 bg-gray-900 border border-white/10 rounded-lg px-2 py-2 text-sm"><button data-act="invAdd" class="bg-gray-700 hover:bg-gray-600 px-3 rounded-lg text-sm font-bold">Guardar</button></div></div>
     <button data-act="closeAccount" ${pend > 0.01 ? 'disabled' : ''} class="w-full bg-indigo-600 hover:bg-indigo-500 font-bold py-3 rounded-lg">Cerrar cuenta</button></div>`, true);
   payHint();
 }
 function payHint() {
   const sel = $('pay-method'); if (!sel) return;
-  const cur = METHODS[sel.value][1];
+  const cur = (METHODS[sel.value] || METHODS.efectivo_usd)[1];
   $('pay-hint').textContent = cur === 'VES' ? (S.rate ? `Monto en Bs (tasa ${bsFmt(S.rate)}).` : 'No hay tasa cargada: no se puede cobrar en Bs.') : 'Monto en USD.';
+  payEq();
+}
+function payEq() {
+  const sel = $('pay-method'), inp = $('pay-amount'), out = $('pay-eq'); if (!sel || !inp || !out) return;
+  const cur = (METHODS[sel.value] || METHODS.efectivo_usd)[1], v = parseFloat(inp.value);
+  out.textContent = !(v > 0) || !S.rate ? '' : cur === 'VES' ? '≈ ' + usd(v / S.rate) : '≈ ' + bsFmt(v * S.rate);
 }
 async function refreshAccount() {
   const id = S.acc.id; await Promise.all([loadVisits(), loadTables(), loadTotals()]);
@@ -596,7 +669,7 @@ async function refreshAccount() {
    ADMINISTRACIÓN
    ===================================================================== */
 function renderAdmin() {
-  const tabs = [['menu', 'Menú y precios'], ['tasa', 'Tasa de cambio'], ['ruleta', 'Ruleta y puntos'], ['personal', 'Personal']];
+  const tabs = [['menu', 'Menú y precios'], ['tasa', 'Tasa y operación'], ['ruleta', 'Ruleta y puntos'], ['personal', 'Personal']];
   let body = '';
   if (S.adminTab === 'menu') body = adminMenu();
   else if (S.adminTab === 'tasa') body = adminRate();
@@ -617,13 +690,36 @@ function adminMenu() {
         <button data-act="adminActive" data-id="${i.id}" class="px-2.5 py-1 rounded-full text-[11px] font-bold ${i.active ? 'bg-sky-700' : 'bg-gray-600'}">${i.active ? 'En carta' : 'Oculto'}</button></div>`).join('')}</div>`).join('')}`;
 }
 function adminRate() {
-  return `<div class="max-w-md space-y-4"><div class="bg-gray-800 border border-gray-700 rounded-xl p-4"><h3 class="font-bold mb-1">Tasa vigente</h3>
-    <p class="text-2xl font-mono text-emerald-300">${S.rate ? bsFmt(S.rate) : 'Sin tasa'}</p>
-    ${S.rateRow ? `<p class="text-xs text-gray-400">Cargada: ${new Date(S.rateRow.created_at).toLocaleString('es-VE')} (${esc(S.rateRow.source)})</p>` : ''}</div>
-    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4 space-y-2"><h3 class="font-bold">Cargar tasa del día (Bs por USD)</h3>
-      <input id="rate-input" type="number" step="0.0001" min="0" class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 font-mono">
+  fetchRateLogOnce();
+  const auto = (S.settings.rate_mode || 'auto') !== 'manual';
+  const srcTxt = S.rateRow ? (S.rateRow.source === 'bcv_auto' ? 'BCV automática' : 'Cargada a mano') : '';
+  const ageH = S.rateRow ? (Date.now() - new Date(S.rateRow.created_at).getTime()) / 3600000 : 0;
+  const lg = (S.rateLog || [])[0];
+  const seg = (m, label) => `<button data-act="rateMode" data-m="${m}" class="flex-1 px-3 py-2 rounded-lg text-sm font-semibold ${(m === 'auto') === auto ? 'bg-indigo-600 text-white' : 'text-gray-400 hover:text-white'}">${label}</button>`;
+  return `<div class="max-w-xl space-y-4">
+    <div class="bg-gray-850 border border-white/5 rounded-2xl p-5"><div class="text-xs uppercase tracking-wider text-gray-500 mb-1">Tasa vigente (Bs por USD)</div>
+      <p class="text-3xl font-mono text-emerald-300">${S.rate ? bsFmt(S.rate) : 'Sin tasa'}</p>
+      ${S.rateRow ? `<p class="text-xs text-gray-400 mt-1">${srcTxt} · ${new Date(S.rateRow.created_at).toLocaleString('es-VE')}</p>` : ''}
+      ${auto && ageH > 36 ? '<p class="text-xs text-amber-300 mt-2"><i class="fa-solid fa-triangle-exclamation mr-1"></i>Hace más de 36 horas que no se actualiza. Revisa el estado abajo o cárgala a mano.</p>' : ''}</div>
+    <div class="bg-gray-850 border border-white/5 rounded-2xl p-5 space-y-3"><h3 class="font-bold">Actualización de la tasa</h3>
+      <div class="flex gap-1 bg-gray-900 p-1 rounded-xl">${seg('auto', 'Automática (BCV)')}${seg('manual', 'Manual')}</div>
+      <p class="text-xs text-gray-400">${auto ? 'El sistema consulta el dólar oficial cada 2 horas y la actualiza solo.' : 'El sistema NO cambia la tasa solo: la cargas tú.'}</p>
+      <p class="text-[11px] text-gray-500">Última consulta automática: ${lg ? esc(lg.status) + ' · ' + new Date(lg.requested_at).toLocaleString('es-VE') + (lg.detail ? ' · ' + esc(lg.detail) : '') : (S.rateLog ? 'sin registros' : 'cargando…')}</p></div>
+    <div class="bg-gray-850 border border-white/5 rounded-2xl p-5 space-y-2"><h3 class="font-bold">Cargar la tasa a mano</h3>
+      <input id="rate-input" type="number" step="0.0001" min="0" class="w-full bg-gray-900 border border-white/10 rounded-lg px-3 py-2 font-mono">
       <button data-act="saveRate" class="w-full bg-emerald-600 hover:bg-emerald-500 font-bold py-2.5 rounded-lg">Guardar tasa</button>
-      <p class="text-[11px] text-gray-400">Los cobros en Bs solo se aceptan con esta tasa (margen de 1%).</p></div></div>`;
+      <p class="text-[11px] text-gray-400">Los cobros en Bs solo se aceptan con la tasa vigente (margen de 1%).</p></div>
+    <div class="bg-gray-850 border border-white/5 rounded-2xl p-5 space-y-2"><h3 class="font-bold">Tiempo de las comandas</h3>
+      <label class="text-sm text-gray-300">Minutos objetivo para entregar una comanda
+        <input id="kds-target" type="number" min="3" max="120" value="${Number(S.settings.kds_target_minutes) || 15}" class="w-full mt-1 bg-gray-900 border border-white/10 rounded-lg px-3 py-2"></label>
+      <p class="text-[11px] text-gray-400">La comanda pasa de verde a rojo poco a poco y empieza a parpadear al cumplirse ese tiempo.</p>
+      <button data-act="saveKds" class="bg-indigo-600 hover:bg-indigo-500 px-4 py-2 rounded-lg text-sm font-bold">Guardar</button></div></div>`;
+}
+let rateLogFetched = false;
+async function fetchRateLogOnce(force) {
+  if (rateLogFetched && !force) return;
+  rateLogFetched = true;
+  try { S.rateLog = must(await sb.from('rate_fetch_log').select('*').order('requested_at', { ascending: false }).limit(5)); if (S.view === 'admin' && S.adminTab === 'tasa') safeRender(); } catch (e) { rateLogFetched = false; }
 }
 function adminRoulette() {
   fetchPrizesOnce();
@@ -671,6 +767,11 @@ function itemForm(i) {
 /* =====================================================================
    ACCIONES (delegación de eventos)
    ===================================================================== */
+async function saveSettingsRow(settings) {
+  const rows = must(await sb.from('restaurants').update({ settings }).eq('id', S.rid).select());
+  if (!rows || !rows.length) throw new Error('Solo el administrador puede cambiar estos ajustes');
+  S.settings = settings;
+}
 const ACT = {
   logout: async () => { await sb.auth.signOut(); location.reload(); },
   backdrop: (d, el, e) => { if (e.target === el) closeModal(); },
@@ -769,8 +870,22 @@ const ACT = {
   discAdd: async () => {
     const pct = parseFloat($('disc-pct').value), reason = $('disc-reason').value.trim();
     if (!(pct > 0 && pct <= 100) || !reason) { toast('Indica el porcentaje y el motivo', 'warn'); return; }
-    must(await sb.from('discounts').insert({ visit_id: S.acc.id, percent: pct, reason }));
+    await rpc('apply_discount', { p_visit_id: S.acc.id, p_percent: pct, p_reason: reason });
     toast('Descuento aplicado'); await refreshAccount();
+  },
+  discVoid: async (d) => {
+    if (!confirm('¿Quitar este descuento? Quedará registrado como anulado.')) return;
+    await rpc('void_discount', { p_discount_id: d.id, p_reason: 'Quitado por gerencia' });
+    toast('Descuento quitado'); await refreshAccount();
+  },
+  discChange: async (d) => {
+    const cur = S.acc.discs.find((x) => x.id === d.id);
+    const pct = parseFloat(prompt('Nuevo porcentaje de descuento:', cur ? cur.percent : ''));
+    if (!(pct > 0 && pct <= 100)) { toast('Porcentaje inválido', 'warn'); return; }
+    const reason = (prompt('Motivo del cambio:', cur ? cur.reason : '') || '').trim();
+    if (!reason) { toast('Indica el motivo', 'warn'); return; }
+    await rpc('change_discount', { p_discount_id: d.id, p_percent: pct, p_reason: reason });
+    toast('Descuento cambiado'); await refreshAccount();
   },
   invAdd: async () => {
     const num = $('inv-num').value.trim(); if (!num) { toast('Escribe el número de factura', 'warn'); return; }
@@ -784,11 +899,22 @@ const ACT = {
 
   saveRate: async () => {
     const r = parseFloat($('rate-input').value); if (!(r > 0)) { toast('Tasa inválida', 'warn'); return; }
-    must(await sb.from('exchange_rates').insert({ rate: r, source: 'manual' })); await loadRate(); render(); toast('Tasa guardada');
+    must(await sb.from('exchange_rates').insert({ rate: r, source: 'manual' })); await loadRate(); render();
+    const auto = (S.settings.rate_mode || 'auto') !== 'manual';
+    toast(auto ? 'Tasa guardada. Estás en modo automático: la próxima actualización del BCV la reemplazará.' : 'Tasa guardada', auto ? 'warn' : 'ok');
+  },
+  rateMode: async (d) => {
+    await saveSettingsRow({ ...S.settings, rate_mode: d.m }); render();
+    toast(d.m === 'manual' ? 'Modo manual: la tasa ya no se actualiza sola' : 'Modo automático: se actualiza sola con el BCV');
+  },
+  saveKds: async () => {
+    const n = parseInt($('kds-target').value, 10);
+    if (!(n >= 3 && n <= 120)) { toast('Indica entre 3 y 120 minutos', 'warn'); return; }
+    await saveSettingsRow({ ...S.settings, kds_target_minutes: n }); render(); toast('Guardado');
   },
   saveSettings: async () => {
-    const settings = { ...S.settings, points_per_usd: parseFloat($('set-ppu').value) || 0, roulette_every_n_visits: parseInt($('set-every').value, 10) || 0 };
-    must(await sb.from('restaurants').update({ settings }).eq('id', S.rid)); S.settings = settings; toast('Reglas guardadas');
+    await saveSettingsRow({ ...S.settings, points_per_usd: parseFloat($('set-ppu').value) || 0, roulette_every_n_visits: parseInt($('set-every').value, 10) || 0 });
+    toast('Reglas guardadas');
   },
   prizeActive: async (d) => { const p = S.prizes.find((x) => x.id === d.id); must(await sb.from('roulette_prizes').update({ active: !p.active }).eq('id', p.id)); await fetchPrizesOnce(true); },
   staffActive: async (d) => { const p = S.staffList.find((x) => x.user_id === d.id); must(await sb.from('staff').update({ active: !p.active }).eq('user_id', p.user_id)); await fetchStaffOnce(true); },
@@ -824,8 +950,12 @@ const CHG = {
 };
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-act]'); if (!el || !ACT[el.dataset.act]) return;
+  // El fondo del modal solo actúa si el clic fue en el fondo mismo, no en lo que contiene.
+  if (el.dataset.act === 'backdrop' && e.target !== el) return;
+  // Nunca bloquear el comportamiento normal de casillas, campos y etiquetas.
+  if (e.target.closest('input, select, textarea, label') && !e.target.closest('button')) return;
   if (el.disabled || el.dataset.busy) return;
-  e.preventDefault();
+  if (el.tagName === 'BUTTON' || el.tagName === 'A') e.preventDefault();
   el.dataset.busy = '1'; el.classList.add('opacity-60');
   Promise.resolve().then(() => ACT[el.dataset.act](el.dataset, el, e))
     .catch((err) => toast(errMsg(err), 'error'))
@@ -835,7 +965,7 @@ document.addEventListener('change', (e) => {
   const el = e.target.closest('[data-change]'); if (!el || !CHG[el.dataset.change]) return;
   Promise.resolve().then(() => CHG[el.dataset.change](el.dataset, el)).catch((err) => toast(errMsg(err), 'error'));
 });
-document.addEventListener('input', (e) => { if (e.target.dataset && e.target.dataset.bind === 'note') S.note = e.target.value; });
+document.addEventListener('input', (e) => { if (e.target.dataset && e.target.dataset.bind === 'note') S.note = e.target.value; if (e.target.id === 'pay-amount') payEq(); });
 
 boot();
 </script>
